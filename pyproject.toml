@@ -1,0 +1,14 @@
+[project]
+name = "comfyui-frame-mask-editor"
+description = "AusBoss-styled frame selector, precision VFX Mask Editor, SAM 3 AI Pick/Text Find, dynamic bidirectional SAM 3.1 video tracker, and BiRefNet fine-edge matting node for ComfyUI."
+version = "3.1.0"
+license = { file = "LICENSE" }
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/dhhs05/ComfyUI-FrameMaskEditor"
+
+[tool.comfy]
+PublisherId = "dhhs05"
+DisplayName = "Frame Select & Precision Mask Editor"
+Icon = ""

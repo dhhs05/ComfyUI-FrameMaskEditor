@@ -1,2 +1,46 @@
-# ComfyUI-FrameMaskEditor
-AusBoss-styled frame selector, precision VFX Mask Editor, SAM 3 AI Pick/Text Find, dynamic bidirectional SAM 3.1 video tracker, and BiRefNet fine-edge matting node for ComfyUI.
+# ComfyUI-FrameMaskEditor (v3.1.0)
+
+An AusBoss-styled **Frame Selector, Precision VFX Mask Editor & Dynamic SAM 3.1 Multi-Keyframe Video Tracker** custom node for ComfyUI — engineered for `SeCVideoSegmentation` (`input_mask` + `annotation_frame_idx`), **MatAnyone 2** fine-strand matting, and studio-grade standalone dynamic video masking with zero extra pip dependencies.
+
+## Latest in v3.1.0
+1. **Mode-First UI Segregation (Node Card & Full-Screen Modal):** Prominent top-level **`🎯 Single Frame (SeC / MatAnyone)` | `🎬 SAM 3.1 Video Track`** switcher hides video-tracking clutter in Single Frame mode and tucks Exclude Distractors + Object ID pills into a collapsible sub-drawer in Video Track mode.
+2. **Dual `● Include (+)` / `● Exclude (−)` Layers in Both Modes:** Paint positive subject masks (`Slot 1: mask`) and negative holdout/distractor mattes (`Slot 8: exclude_mask`) inside a single node in both Single Frame and Video Track modes, with NLE-style bottom timeline/object docking and sidebar PNG Import/Export.
+3. **3-Layer Safe Exclude Tracking Guards (`exclude_mode`):** Switch between `track_distractor_safe` (auto-clamps high-overlap negative strokes to local-only and rejects runaway/subject-colliding exclude tracks) and `local_frames_only`, backed by race-free frame load buffers and stale-ID fallback protection.
+4. **60 FPS GPU-Cached Modal Compositor:** Replaced per-pointermove CPU pixel loops with offscreen GPU tint caches, partial dirty-rect brush updates, `requestAnimationFrame` coalescing, and debounced frame scrubbing.
+5. **1:1 SAM Pick Cursor Alignment:** Added a live `ResizeObserver` on the editor stage and per-frame backing-pixel sync so opening/closing contextual toolbars (`SAM Pick`, `LAB Wand`, `Smart Brush`, `Polish`) never offsets pointer coordinates.
+
+## Core Studio Capabilities
+- **In-Editor `▶ Track Clip` + Live Scrub-to-Fix:** Bidirectional SAM 3.1 multi-keyframe tracking directly in the modal with shared `_LIVE_TRACK_CACHE` (no double-tracking on Queue Prompt), **`⛔ Empty Break`** stop barriers, **Auto-Detect Arrivals**, clickable **Multi-Object ID Manager** (`track_object_ids` + `Slot 9: id_preview`), and **Temporal Anti-Flicker (`0–5f`)**.
+- **9 Precision Tools + AI Assist Bar:** Brush (`B`), Eraser (`E`), **SAM 3 AI Pick (`S`)** (1-click, smart stroke, & Multi-Point `+ / −` Refine), Polygon Roto Pen (`P`), Freehand Lasso (`L`), Flood Fill (`G`), **LAB Color Wand (`W`)**, **Smart Color Brush (`C`)**, Hand/Pan (`H` / `Space`), SAM 3 Text Find, BiRefNet Subject/BG, Live **`✨ Polish`** Before/After split-wipe (`smooth_edges`, `guided_snap`, `guided_thin_snap`, `birefnet_fine_edges`, `grabcut_snap`), and **`⚡ Best Frame`** sharpest-frame scanner.
+- **10 Outputs (Backwards-Compatible Slots 0–7 + Appended Slots 8–9):**
+  - `0..7`: `image`, `mask`, `frame_index`, `original`, `width`, `height`, `prompt_image`, `mask_overlay` (`red_tint`, `teal_tint`, `green_tint`, `contour_only`, `cutout_dim_bg`, `rgba_embedded`, `id_labels`).
+  - `8`: `exclude_mask` (`MASK`) — Separate negative layer / tracked distractor matte.
+  - `9`: `id_preview` (`IMAGE`) — Color-coded per-object preview with `ID 0`, `ID 1`, `ID 2` badges.
+
+## Install
+```bash
+cd ComfyUI/custom_nodes
+git clone https://github.com/dhhs05/ComfyUI-FrameMaskEditor.git
+```
+Restart ComfyUI — no extra `pip install` required (uses built-in `torch`, `numpy`, `cv2`, `PIL`, `aiohttp`).
+
+## Recommended Wiring
+```text
+# Option 1 — Dynamic SAM 3.1 Multi-Keyframe Video Tracking:
+LoadVideo ─────────────────────────► FrameMaskEditor.images  (video_mode = sam3_track_video)
+LoadCheckpoint (sam3.1_multiplex) ─► FrameMaskEditor.sam3_model + sam3_clip
+                                       ├─ mask         ──► Full (T, H, W) dynamically tracked video mask
+                                       ├─ mask_overlay ──► PreviewAnimation QC (or RGBA cutout)
+                                       ├─ exclude_mask ──► Tracked occluder / distractor matte
+                                       └─ id_preview   ──► Color-coded ID 0 / ID 1 / ID 2 inspection clip
+
+# Option 2 — SeC-4B Hero Seed Frame:
+Video ──► FrameMaskEditor.images (video_mode = single_seed_frame, edge_refine = guided_snap, sec_binarize = True)
+            ├─ mask        ──► SeCVideoSegmentation.input_mask
+            └─ frame_index ──► SeCVideoSegmentation.annotation_frame_idx (tracking_direction = bidirectional)
+
+# Option 3 — MatAnyone 2 Fine Strands / Hair Matting:
+Video ──► FrameMaskEditor.images (Smart Brush [C] + guided_thin_snap or birefnet_fine_edges, sec_binarize = False)
+            ├─ mask        ──► MatAnyoneMatte.mask
+            └─ frame_index ──► MatAnyoneMatte.mask_frame_index
+```
