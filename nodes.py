@@ -39,6 +39,8 @@ MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS
 _LIVE_NODE_CACHE: dict[str, dict] = {}
 _LIVE_TRACK_CACHE: dict[str, dict] = {}
 _GLOBAL_SAM3_CACHE: dict[str, dict] = {}
+_REFRESH_NONCE: dict[str, int] = {}
+_REFRESH_GLOBAL_SEQ: int = 0
 _SAM3_WORD_CACHE: OrderedDict = OrderedDict()
 _SAM3_VISION_CACHE: OrderedDict = OrderedDict()
 _BG_MODEL_CACHE: OrderedDict = OrderedDict()
@@ -2349,6 +2351,7 @@ class FrameMaskEditor:
 
     RETURN_TYPES = ("IMAGE", "MASK", "INT", "IMAGE", "INT", "INT", "IMAGE", "IMAGE", "MASK", "IMAGE")
     RETURN_NAMES = ("image", "mask", "frame_index", "original", "width", "height", "prompt_image", "mask_overlay", "exclude_mask", "id_preview")
+    OUTPUT_NODE = True
     OUTPUT_TOOLTIPS = (
         "Selected frame (or full tracked video in sam3_track_video mode) in BHWC format.",
         "Conditioned mask: (1, H, W) seed for SeC-4B / MatAnyone in single_seed_frame mode, or full dynamically tracked (T, H, W) video mask batch in sam3_track_video mode.",
@@ -2383,13 +2386,17 @@ class FrameMaskEditor:
         track_object_ids="",
         temporal_smooth=0,
         exclude_mode="track_distractor_safe",
+        unique_id=None,
         **kwargs,
     ):
+        nid = _safe_id(unique_id or "0") if unique_id is not None else None
+        refresh_tok = _REFRESH_NONCE.get(nid, 0) if nid is not None else _REFRESH_GLOBAL_SEQ
         h = hashlib.sha256()
         h.update(
             f"{source_mode}|{media_file}|{frame_index}|{mask_file}|{video_mode}|{birefnet_model}|"
             f"{keyframe_masks}|{track_new_prompt}|{track_det_threshold}|{max_objects}|{detect_interval}|"
-            f"{empty_frames}|{exclude_masks}|{exclude_prompt}|{track_object_ids}|{temporal_smooth}|{exclude_mode}".encode("utf-8")
+            f"{empty_frames}|{exclude_masks}|{exclude_prompt}|{track_object_ids}|{temporal_smooth}|{exclude_mode}|"
+            f"ref:{refresh_tok}".encode("utf-8")
         )
         mpath = _resolve_mask_path(mask_file)
         if mpath and os.path.isfile(mpath):
@@ -2470,14 +2477,15 @@ class FrameMaskEditor:
                 rgb_u8 = frames_u8_all[idx]
                 h, w = int(rgb_u8.shape[0]), int(rgb_u8.shape[1])
 
+                prev_c = _LIVE_NODE_CACHE.get(nid) or {}
                 cache_entry = {
                     "frames_u8": frames_u8_all,
                     "frame_count": total_frames,
                     "width": w,
                     "height": h,
                     "input_masks": None,
-                    "sam3_model": sam3_model,
-                    "sam3_clip": sam3_clip,
+                    "sam3_model": sam3_model if sam3_model is not None else prev_c.get("sam3_model"),
+                    "sam3_clip": sam3_clip if sam3_clip is not None else prev_c.get("sam3_clip"),
                     "updated_at": time.time(),
                 }
                 if mask is not None:
@@ -2994,6 +3002,19 @@ def _register_routes():
         source_mode = request.query.get("source_mode", "input folder")
         files = _list_media_files(source_mode)
         return web.json_response({"files": [f for f in files if f]})
+
+    @routes.post("/frame_mask_editor/prepare_refresh")
+    async def fme_prepare_refresh(request):
+        global _REFRESH_GLOBAL_SEQ
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        nid = _safe_id(payload.get("node_id", "0"))
+        nonce = int(time.time_ns())
+        _REFRESH_NONCE[nid] = nonce
+        _REFRESH_GLOBAL_SEQ += 1
+        return web.json_response({"ok": True, "node_id": nid, "nonce": nonce})
 
     @routes.get("/frame_mask_editor/ai_status")
     async def fme_ai_status(request):

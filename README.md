@@ -1,8 +1,13 @@
-# ComfyUI-FrameMaskEditor (v3.1.0)
+# ComfyUI-FrameMaskEditor (v3.2.0)
 
 An AusBoss-styled **Frame Selector, Precision VFX Mask Editor & Dynamic SAM 3.1 Multi-Keyframe Video Tracker** custom node for ComfyUI — engineered for `SeCVideoSegmentation` (`input_mask` + `annotation_frame_idx`), **MatAnyone 2** fine-strand matting, and studio-grade standalone dynamic video masking with zero extra pip dependencies.
 
-## Latest in v3.1.0
+## Latest in v3.2.0
+1. **One-Click Selective Input Video Refresh (`↻ Refresh` on Node Card & `↻ Video` in Modal):** Queues **only** the upstream `images` (and optional `mask`) chain directly into this `FrameMaskEditor` node (`OUTPUT_NODE = True`, resolving KJNodes `GetNode`/`SetNode` virtual links automatically) without triggering downstream samplers, video trackers, or render outputs.
+2. **Instant Cache-Only Fast Path:** Forces lightweight `single_seed_frame` + `edge_refine = none` execution during refresh, omits heavy `sam3_model`/`sam3_clip` loaders while preserving already-cached SAM 3 pointers in `_LIVE_NODE_CACHE`, bumps a per-node `/frame_mask_editor/prepare_refresh` nonce in `IS_CHANGED`, and automatically updates live preview frames, frame count, and modal scrubber bounds.
+3. **Auto-Queue Prompt on Editor Open:** Clicking **Open Mask Editor** on an uncached wired video now offers one-click upstream video caching before opening the modal instead of blocking with a dead-end alert.
+
+## Previous Release (v3.1.0)
 1. **Mode-First UI Segregation (Node Card & Full-Screen Modal):** Prominent top-level **`🎯 Single Frame (SeC / MatAnyone)` | `🎬 SAM 3.1 Video Track`** switcher hides video-tracking clutter in Single Frame mode and tucks Exclude Distractors + Object ID pills into a collapsible sub-drawer in Video Track mode.
 2. **Dual `● Include (+)` / `● Exclude (−)` Layers in Both Modes:** Paint positive subject masks (`Slot 1: mask`) and negative holdout/distractor mattes (`Slot 8: exclude_mask`) inside a single node in both Single Frame and Video Track modes, with NLE-style bottom timeline/object docking and sidebar PNG Import/Export.
 3. **3-Layer Safe Exclude Tracking Guards (`exclude_mode`):** Switch between `track_distractor_safe` (auto-clamps high-overlap negative strokes to local-only and rejects runaway/subject-colliding exclude tracks) and `local_frames_only`, backed by race-free frame load buffers and stale-ID fallback protection.
