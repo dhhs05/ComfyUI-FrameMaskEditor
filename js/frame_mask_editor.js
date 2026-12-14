@@ -107,7 +107,7 @@ const CSS = `
   background: #0b1e22;
   border: 1px solid #1f5460;
   border-radius: 6px;
-  padding: 5px 8px;
+  padding: 4px 6px 4px 8px;
   font-size: 11px;
   color: #7ee8db;
   display: flex;
@@ -115,6 +115,31 @@ const CSS = `
   justify-content: space-between;
   gap: 6px;
 }
+.fme-wired-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.fme-wired-status.err { color: #fca5a5; }
+.fme-wired-refresh {
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid #2dd4bf;
+  background: #14424d;
+  color: #ecfeff;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.12s;
+}
+.fme-wired-refresh:hover:not(:disabled) { background: #1a5b6a; color: #ffffff; }
+.fme-wired-refresh:disabled { opacity: 0.65; cursor: wait; border-color: #fde047; color: #fde047; }
 .fme-preview-wrap {
   position: relative;
   width: 100%;
@@ -1196,6 +1221,7 @@ function openPrecisionMaskEditor({
   polishConfig = {},
   birefnetModel = "auto",
   initialTrackObjects = [],
+  onRefreshVideo = null,
   onSave,
 }) {
   ensureStyles();
@@ -1205,7 +1231,7 @@ function openPrecisionMaskEditor({
 
   // State
   let curFrame = clamp(initialFrame || 0, 0, Math.max(0, (frameCount || 1) - 1));
-  const totalFrames = Math.max(1, frameCount || 1);
+  let totalFrames = Math.max(1, frameCount || 1);
   let imgObj = null;
   let imgW = 512;
   let imgH = 512;
@@ -1989,8 +2015,53 @@ function openPrecisionMaskEditor({
       loadEditorFrame(curFrame, false);
     }
   };
-  if (totalFrames > 1) {
-    topMid.append(btnPrevF, frameSlider, btnNextF, frameLbl, btnBestF);
+  const btnRefreshVid = document.createElement("button");
+  btnRefreshVid.className = "fme-m-btn";
+  btnRefreshVid.textContent = "↻ Video";
+  btnRefreshVid.title = "Queue ONLY the upstream input video into this node (without running downstream render) and reload the live frames here.";
+  btnRefreshVid.onclick = async () => {
+    if (st.aiBusy || typeof onRefreshVideo !== "function") return;
+    btnRefreshVid.disabled = true;
+    btnRefreshVid.textContent = "⏳ Video…";
+    setAiStatus("Queuing upstream input video…", "busy");
+    try {
+      const res = await onRefreshVideo();
+      if (!res?.ok) {
+        setAiStatus(res?.error || "Video refresh failed", "err");
+        return;
+      }
+      const nextTotal = Math.max(1, Number(res.frameCount || 1));
+      totalFrames = nextTotal;
+      frameSlider.max = String(Math.max(0, totalFrames - 1));
+      curFrame = clamp(curFrame, 0, totalFrames - 1);
+      frameSlider.value = String(curFrame);
+      updateFrameLabel();
+      const showScrub = totalFrames > 1;
+      [btnPrevF, frameSlider, btnNextF, frameLbl, btnBestF].forEach((el) => {
+        el.style.display = showScrub ? "" : "none";
+      });
+      trackedViewActive = false;
+      trackedOverlayImg = null;
+      trackedGrayImg = null;
+      polishHasResult = false;
+      loadEditorFrame(curFrame, true);
+      setAiStatus(`✓ Input video refreshed (${totalFrames}f · ${res.width || 0}×${res.height || 0})`, "ok");
+    } catch (err) {
+      setAiStatus(`Refresh error: ${err?.message || err}`, "err");
+    } finally {
+      btnRefreshVid.disabled = false;
+      btnRefreshVid.textContent = "↻ Video";
+    }
+  };
+
+  topMid.append(btnPrevF, frameSlider, btnNextF, frameLbl, btnBestF);
+  if (totalFrames <= 1) {
+    [btnPrevF, frameSlider, btnNextF, frameLbl, btnBestF].forEach((el) => {
+      el.style.display = "none";
+    });
+  }
+  if (wired && typeof onRefreshVideo === "function") {
+    topMid.appendChild(btnRefreshVid);
   }
 
   // Right: Track Clip + Save / Cancel
@@ -4634,6 +4705,9 @@ function buildFrameMaskPanel(node) {
     width: 0,
     height: 0,
     wiredCached: false,
+    refreshing: false,
+    refreshMsg: "",
+    refreshErr: false,
     drawerOpen: false,
     excDrawerOpen: false,
     previewReqId: 0,
@@ -4655,6 +4729,20 @@ function buildFrameMaskPanel(node) {
   const wiredBanner = document.createElement("div");
   wiredBanner.className = "fme-wired-banner";
   wiredBanner.style.display = "none";
+  const wiredStatusLeft = document.createElement("span");
+  wiredStatusLeft.className = "fme-wired-status";
+  wiredStatusLeft.textContent = "● Wired Input Active";
+  const btnWiredRefresh = document.createElement("button");
+  btnWiredRefresh.type = "button";
+  btnWiredRefresh.className = "fme-wired-refresh";
+  btnWiredRefresh.textContent = "↻ Refresh";
+  btnWiredRefresh.title = "Queue ONLY the upstream input video into this node to load/refresh frames (never runs downstream samplers or renders).";
+  btnWiredRefresh.addEventListener("pointerdown", (e) => e.stopPropagation());
+  btnWiredRefresh.onclick = (e) => {
+    e.stopPropagation();
+    queueInputVideoRefresh();
+  };
+  wiredBanner.append(wiredStatusLeft, btnWiredRefresh);
 
   const seg = document.createElement("div");
   seg.className = "fme-seg";
@@ -5243,7 +5331,7 @@ function buildFrameMaskPanel(node) {
     if (meta.width > 0 && meta.height > 0) {
       metaLine.textContent = `${meta.width}×${meta.height} · F ${idx}/${Math.max(0, meta.frameCount - 1)}${maskTag}`;
     } else {
-      metaLine.textContent = isImagesWired() ? "Wired video — Queue once to cache frames" : "Select or load a media file";
+      metaLine.textContent = isImagesWired() ? "Wired video — Click ↻ Refresh to queue input" : "Select or load a media file";
     }
   }
 
@@ -5394,16 +5482,197 @@ function buildFrameMaskPanel(node) {
     };
     im.onerror = () => {
       if (reqId !== meta.previewReqId) return;
-      drawEmpty(wired ? "Queue once to cache wired frames" : "Load or pick an image/video");
+      drawEmpty(wired ? "Click ↻ Refresh to queue wired video" : "Load or pick an image/video");
     };
     im.src = api.apiURL(`/frame_mask_editor/frame?${q.toString()}`);
   }
 
-  function launchEditor() {
+  async function queueInputVideoRefresh() {
+    if (meta.refreshing) return { ok: false, error: "Refresh already in progress" };
+    if (!isImagesWired()) {
+      await refreshMediaList();
+      await fetchMediaInfoAndPreview();
+      return { ok: true, frameCount: meta.frameCount, width: meta.width, height: meta.height };
+    }
+    if (node.mode === 2 || node.mode === 4) {
+      meta.refreshErr = true;
+      meta.refreshMsg = "Un-bypass node to refresh video";
+      syncUI();
+      return { ok: false, error: "Node is muted/bypassed — un-bypass it first" };
+    }
+
+    meta.refreshing = true;
+    meta.refreshErr = false;
+    meta.refreshMsg = "Queuing input video…";
+    syncUI();
+
+    const cleanupFns = [];
+    let settled = false;
+    let timeoutId = 0;
+
+    try {
+      // 1. Bump per-node refresh nonce so IS_CHANGED guarantees fresh _LIVE_NODE_CACHE population
+      try {
+        await api.fetchApi("/frame_mask_editor/prepare_refresh", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ node_id: String(node.id ?? 0) }),
+        });
+      } catch {}
+
+      // 2. Serialize graph (resolves GetNode/SetNode virtual links into real [srcId, slot] edges)
+      const full = await app.graphToPrompt();
+      const output = full?.output || {};
+      let targetKey = String(node.id);
+      if (!output[targetKey]) {
+        const suffix = `:${node.id}`;
+        const match = Object.keys(output).find((k) => k === targetKey || k.endsWith(suffix));
+        if (match) targetKey = match;
+      }
+      if (!output[targetKey]) {
+        throw new Error("Node not active in graph (check bypass/subgraph)");
+      }
+
+      // 3. Collect ONLY this node + upstream ancestors of `images` (and `mask` if wired).
+      //    Excludes sam3_model/sam3_clip (avoids heavy checkpoint load) & ALL downstream nodes!
+      const cloneObj = (obj) => (typeof structuredClone === "function" ? structuredClone(obj) : JSON.parse(JSON.stringify(obj)));
+      const subOutput = {};
+      const tgtClone = cloneObj(output[targetKey]);
+      if (tgtClone.inputs) {
+        tgtClone.inputs.video_mode = "single_seed_frame";
+        tgtClone.inputs.edge_refine = "none";
+        tgtClone.inputs.free_vram = false;
+        delete tgtClone.inputs.sam3_model;
+        delete tgtClone.inputs.sam3_clip;
+      }
+      subOutput[targetKey] = tgtClone;
+
+      const visited = new Set([targetKey]);
+      const bfs = [];
+      const enqueueInputRefs = (nodeDef) => {
+        const ins = nodeDef?.inputs || {};
+        for (const val of Object.values(ins)) {
+          if (Array.isArray(val) && val.length >= 2 && (typeof val[0] === "string" || typeof val[0] === "number")) {
+            const srcId = String(val[0]);
+            if (!visited.has(srcId) && output[srcId]) {
+              visited.add(srcId);
+              bfs.push(srcId);
+            }
+          }
+        }
+      };
+      enqueueInputRefs(tgtClone);
+      while (bfs.length) {
+        const cur = bfs.shift();
+        const cloned = cloneObj(output[cur]);
+        subOutput[cur] = cloned;
+        enqueueInputRefs(cloned);
+      }
+
+      // 4. Arm completion listeners BEFORE submitting partial prompt to eliminate race conditions
+      let expectedPromptId = null;
+      const donePromise = new Promise((resolve, reject) => {
+        const finish = (ok, errMsg = "") => {
+          if (settled) return;
+          settled = true;
+          if (timeoutId) { clearTimeout(timeoutId); timeoutId = 0; }
+          cleanupFns.splice(0).forEach((fn) => { try { fn(); } catch {} });
+          if (ok) resolve(true);
+          else reject(new Error(errMsg || "Refresh execution failed"));
+        };
+        const listen = (evName, handler) => {
+          api.addEventListener(evName, handler);
+          cleanupFns.push(() => api.removeEventListener(evName, handler));
+        };
+        listen("executed", (ev) => {
+          const d = ev?.detail || {};
+          if (String(d.node) === targetKey || (expectedPromptId && d.prompt_id === expectedPromptId && String(d.node) === targetKey)) {
+            finish(true);
+          }
+        });
+        listen("execution_cached", (ev) => {
+          const d = ev?.detail || {};
+          if (expectedPromptId && d.prompt_id === expectedPromptId && Array.isArray(d.nodes) && d.nodes.map(String).includes(targetKey)) {
+            finish(true);
+          }
+        });
+        listen("execution_success", (ev) => {
+          const d = ev?.detail || {};
+          if (expectedPromptId && d.prompt_id === expectedPromptId) {
+            finish(true);
+          }
+        });
+        listen("execution_error", (ev) => {
+          const d = ev?.detail || {};
+          if (!expectedPromptId || d.prompt_id === expectedPromptId) {
+            finish(false, d.exception_message || "Upstream video node failed");
+          }
+        });
+        listen("execution_interrupted", (ev) => {
+          const d = ev?.detail || {};
+          if (!expectedPromptId || d.prompt_id === expectedPromptId) {
+            finish(false, "Interrupted");
+          }
+        });
+        timeoutId = setTimeout(() => finish(false, "Timed out waiting for input video"), 120000);
+      });
+
+      const qRes = await api.queuePrompt(0, { output: subOutput, workflow: full.workflow });
+      if (qRes?.error) {
+        const msg = typeof qRes.error === "string" ? qRes.error : (qRes.error.message || "Queue error");
+        throw new Error(msg);
+      }
+      if (qRes?.node_errors && Object.keys(qRes.node_errors).length > 0) {
+        const firstKey = Object.keys(qRes.node_errors)[0];
+        const firstErr = qRes.node_errors[firstKey]?.errors?.[0]?.message || `Node #${firstKey} error`;
+        throw new Error(firstErr);
+      }
+      expectedPromptId = qRes?.prompt_id || null;
+
+      await donePromise;
+      await fetchMediaInfoAndPreview();
+
+      // Clamp frame_index cleanly if the new clip is shorter than the previous selection
+      const curIdx = Math.round(Number(wFrame?.value ?? 0));
+      if (meta.frameCount > 0 && curIdx >= meta.frameCount) {
+        setWidgetValue(node, wFrame, Math.max(0, meta.frameCount - 1));
+      }
+
+      meta.refreshErr = false;
+      meta.refreshMsg = `✓ Refreshed · ${meta.frameCount}f`;
+      syncUI();
+      refreshPreviewCanvas();
+      setTimeout(() => {
+        if (!meta.refreshing && meta.refreshMsg.startsWith("✓")) {
+          meta.refreshMsg = "";
+          syncUI();
+        }
+      }, 2500);
+      return { ok: true, frameCount: meta.frameCount, width: meta.width, height: meta.height };
+    } catch (err) {
+      if (timeoutId) { clearTimeout(timeoutId); timeoutId = 0; }
+      cleanupFns.splice(0).forEach((fn) => { try { fn(); } catch {} });
+      const msg = String(err?.message || err || "Refresh failed").slice(0, 64);
+      meta.refreshErr = true;
+      meta.refreshMsg = msg;
+      console.warn("[FrameMaskEditor] Refresh input video failed:", err);
+      syncUI();
+      return { ok: false, error: msg };
+    } finally {
+      meta.refreshing = false;
+      syncUI();
+    }
+  }
+
+  async function launchEditor() {
     const wired = isImagesWired();
     if (wired && !meta.wiredCached) {
-      alert("Queue the workflow once (with downstream bypassed or Pass-1 switch) so this node caches your wired video frames for live scrubbing & mask painting.");
-      return;
+      const go = confirm(
+        "Wired input video is not cached yet.\n\nClick OK to queue ONLY the upstream input video into this node now (downstream samplers will not run) and open the Mask Editor."
+      );
+      if (!go) return;
+      const res = await queueInputVideoRefresh();
+      if (!res?.ok || !meta.wiredCached) return;
     }
     if (!wired && !String(wFile?.value || "").trim()) {
       alert("Select an image/video from Inputs or Outputs (or click Load) before opening the Mask Editor.");
@@ -5440,6 +5709,7 @@ function buildFrameMaskPanel(node) {
       },
       birefnetModel: String(wBirefModel?.value || "auto"),
       initialTrackObjects: meta.trackedObjects,
+      onRefreshVideo: queueInputVideoRefresh,
       onSave: ({
         maskFile,
         keyframeMasks,
@@ -5487,9 +5757,19 @@ function buildFrameMaskPanel(node) {
     sanitizeWidgets(node, NODE_DEFAULTS);
     const wired = isImagesWired();
     wiredBanner.style.display = wired ? "flex" : "none";
-    wiredBanner.innerHTML = meta.wiredCached
-      ? `<span>● Wired Video Cached</span><span>${meta.frameCount}f · ${meta.width}×${meta.height}</span>`
-      : `<span>● Wired Input Active</span><span>Queue once to cache</span>`;
+    wiredStatusLeft.classList.toggle("err", Boolean(meta.refreshErr));
+    if (meta.refreshing) {
+      wiredStatusLeft.textContent = `⏳ ${meta.refreshMsg || "Queuing input video…"}`;
+    } else if (meta.refreshMsg) {
+      wiredStatusLeft.textContent = meta.refreshMsg;
+    } else if (meta.wiredCached) {
+      wiredStatusLeft.textContent = `● Wired · ${meta.frameCount}f (${meta.width}×${meta.height})`;
+    } else {
+      wiredStatusLeft.textContent = "● Wired Input · Not cached";
+    }
+    btnWiredRefresh.disabled = Boolean(meta.refreshing);
+    btnWiredRefresh.textContent = meta.refreshing ? "⏳ Queuing…" : "↻ Refresh";
+    prevHint.textContent = wired && !meta.wiredCached ? "Click ↻ Refresh to Load Video" : "Click to Edit Mask";
     seg.classList.toggle("fme-dim", wired);
     fileRow.classList.toggle("fme-dim", wired);
 
