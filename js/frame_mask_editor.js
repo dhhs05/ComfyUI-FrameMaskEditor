@@ -833,6 +833,90 @@ const CSS = `
   border: 1px solid #a78bfa;
   color: #ddd6fe;
 }
+.fme-stage-badge.detect {
+  display: block;
+  background: rgba(14, 42, 56, 0.94);
+  border: 1px solid #38bdf8;
+  color: #bae6fd;
+}
+.fme-detect-sel {
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid #24404a;
+  background: #081216;
+  color: #cfe8ef;
+  font-size: 10.5px;
+  font-weight: 600;
+  outline: none;
+  cursor: pointer;
+}
+.fme-detect-sel:focus { border-color: #38bdf8; }
+.fme-m-btn.detect {
+  background: #103247;
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+.fme-m-btn.detect:hover:not(:disabled) { background: #164866; color: #ffffff; }
+.fme-detect-bar {
+  min-height: 32px;
+  padding: 4px 12px;
+  background: #08131a;
+  border-bottom: 1px solid #1b3a4a;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: #a9ccd8;
+  flex-shrink: 0;
+}
+.fme-detect-bar.hidden { display: none; }
+.fme-det-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid #234657;
+  background: #0d1f29;
+  color: #ecfeff;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.12s;
+  user-select: none;
+}
+.fme-det-pill:hover, .fme-det-pill.selected {
+  border-color: #38bdf8;
+  background: #133142;
+  color: #ffffff;
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+}
+.fme-det-pill .ddot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.fme-det-pill .dscore {
+  color: #7dd3fc;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.fme-det-pill .dcopy {
+  padding: 0 3px;
+  border-radius: 3px;
+  color: #93c5fd;
+  font-size: 10.5px;
+  opacity: 0.78;
+}
+.fme-det-pill .dcopy:hover {
+  opacity: 1;
+  background: rgba(56, 189, 248, 0.25);
+  color: #ffffff;
+}
 `;
 
 const ID_PALETTE_HEX = [
@@ -1238,6 +1322,19 @@ function openPrecisionMaskEditor({
   let frameReady = false;
   let curFrameDirty = false;
   let frameLoadSeq = 0;
+  let curTrackPrompt = String(trackNewPrompt || "");
+  let curExcPrompt = String(excludePrompt || "");
+
+  // SAM-Verified Scene Detection & Click-to-Name state
+  let detectBackend = "florence2";
+  let detectScanId = "";
+  let detectItems = [];
+  let detectIsClickLookup = false;
+  let detectShowOverlay = true;
+  let detectHoverId = -1;
+  let detectSelectedId = -1;
+  let detectPillHitRects = [];
+  let nameClickMode = false;
 
   // Dual-Layer Keyframe Store: Include (+) & Exclude (-) + Empty Stop Barriers
   const savedKfFiles = {};
@@ -1988,6 +2085,9 @@ function openPrecisionMaskEditor({
     lassoPts = [];
     samStrokePts = [];
     clearSamMultiPins(false);
+    clearSceneDetections(false);
+    nameClickMode = false;
+    btnNameClick.classList.remove("active");
     polishHasResult = false;
     polyBar.classList.add("hidden");
     curFrame = target;
@@ -2309,6 +2409,50 @@ function openPrecisionMaskEditor({
 
   const aiSep1 = Object.assign(document.createElement("div"), { className: "fme-m-sep" });
 
+  // --- SAM-Verified Scene Detect & Click-to-Name Reverse-Labeling Controls ---
+  const selDetectBackend = document.createElement("select");
+  selDetectBackend.className = "fme-detect-sel";
+  selDetectBackend.title = "Vision backend for discovering scene object labels before SAM 3 live verification.";
+  [
+    { val: "florence2", label: "⚡ Fast (F2)" },
+    { val: "qwenvl", label: "🧠 Smart (Qwen)" },
+  ].forEach((o) => {
+    const opt = document.createElement("option");
+    opt.value = o.val;
+    opt.textContent = o.label;
+    selDetectBackend.appendChild(opt);
+  });
+  selDetectBackend.value = detectBackend;
+  selDetectBackend.addEventListener("pointerdown", (e) => e.stopPropagation());
+  selDetectBackend.onchange = () => {
+    detectBackend = selDetectBackend.value;
+  };
+
+  const btnDetectScene = document.createElement("button");
+  btnDetectScene.type = "button";
+  btnDetectScene.className = "fme-m-btn detect";
+  btnDetectScene.textContent = "🔍 Detect";
+  btnDetectScene.title = "Detect all objects on this frame with Florence-2 / Qwen3-VL and live-verify every label against SAM 3 so floating labels show the exact names SAM 3 recognizes.";
+  btnDetectScene.onclick = () => runSceneDetect();
+
+  const btnNameClick = document.createElement("button");
+  btnNameClick.type = "button";
+  btnNameClick.className = "fme-m-btn";
+  btnNameClick.textContent = "🏷 Name";
+  btnNameClick.title = "Click-to-Name reverse lookup: click any specific prop, bead, or fabric patch to discover the exact text prompt SAM 3 scores highest on it.";
+  btnNameClick.onclick = () => {
+    if (st.aiBusy) return;
+    nameClickMode = !nameClickMode;
+    btnNameClick.classList.toggle("active", nameClickMode);
+    stage.style.cursor = nameClickMode ? "help" : (st.tool === "hand" ? "grab" : "crosshair");
+    if (nameClickMode) {
+      setAiStatus("🏷 Click any object/detail on the frame to find its exact SAM 3 name (Esc to cancel)", "ok");
+    }
+    scheduleRender();
+  };
+
+  const aiSepDetect = Object.assign(document.createElement("div"), { className: "fme-m-sep" });
+
   const btnSubj = document.createElement("button");
   btnSubj.type = "button";
   btnSubj.className = "fme-m-btn";
@@ -2356,10 +2500,177 @@ function openPrecisionMaskEditor({
   function setAiBusy(busy) {
     st.aiBusy = busy;
     btnFind.disabled = busy;
+    btnDetectScene.disabled = busy;
+    btnNameClick.disabled = busy;
     btnSubj.disabled = busy;
     btnBg.disabled = busy;
     btnTrackClip.disabled = busy;
     btnBestF.disabled = busy;
+  }
+
+  function appendCommaTerm(existing, term) {
+    const clean = String(term || "").trim();
+    if (!clean) return String(existing || "").trim();
+    const parts = String(existing || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!parts.some((p) => p.toLowerCase() === clean.toLowerCase())) {
+      parts.push(clean);
+    }
+    return parts.join(", ");
+  }
+
+  function clearSceneDetections(shouldRender = true) {
+    detectScanId = "";
+    detectItems = [];
+    detectIsClickLookup = false;
+    detectHoverId = -1;
+    detectSelectedId = -1;
+    detectPillHitRects = [];
+    syncDetectBar();
+    if (shouldRender) scheduleRender();
+  }
+
+  async function applyDetectedItemMask(item, modeOverride = null) {
+    if (!item || !detectScanId || st.aiBusy) return;
+    const op = modeOverride || st.aiSign;
+    detectSelectedId = Number(item.id);
+    inpFind.value = item.label;
+    syncDetectBar();
+    setAiBusy(true);
+    setAiStatus(`Applying SAM mask "${item.label}"...`, "busy");
+    try {
+      const q = new URLSearchParams({
+        scan_id: String(detectScanId),
+        item_id: String(item.id),
+      });
+      const resp = await api.fetchApi(`/frame_mask_editor/detect_mask?${q.toString()}`);
+      if (!resp.ok) {
+        const msg = await resp.text().catch(() => resp.statusText);
+        setAiStatus(msg || "Detection mask expired — click Detect again", "err");
+        return;
+      }
+      const blob = await resp.blob();
+      await applyPngMaskBlob(blob, op);
+      const act = op === "sub" ? "Subtracted" : "Added";
+      const aliasTxt = Array.isArray(item.aliases) && item.aliases.length
+        ? ` · also: ${item.aliases.slice(0, 2).map((a) => `${a.label} ${Math.round(a.score * 100)}%`).join(", ")}`
+        : "";
+      setAiStatus(`${act} "${item.label}" (${Math.round((item.score || 0) * 100)}%${item.count > 1 ? ` · ${item.count}×` : ""})${aliasTxt}`, "ok");
+    } catch (err) {
+      setAiStatus(`Mask apply error: ${err.message}`, "err");
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  async function runSceneDetect() {
+    if (st.aiBusy || !frameReady) return;
+    nameClickMode = false;
+    btnNameClick.classList.remove("active");
+    stage.style.cursor = st.tool === "hand" ? "grab" : "crosshair";
+    const bkLabel = detectBackend === "qwenvl" ? "Qwen3-VL + SAM 3" : "Florence-2 + SAM 3";
+    setAiBusy(true);
+    btnDetectScene.textContent = "⏳ Scanning...";
+    setAiStatus(`Scanning F${curFrame} with ${bkLabel} (SAM-verifying labels)...`, "busy");
+    try {
+      const resp = await api.fetchApi("/frame_mask_editor/detect_scene", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          node_id: nodeId,
+          wired,
+          media_file: mediaFile || "",
+          source_mode: sourceMode || "input folder",
+          frame_index: curFrame,
+          backend: detectBackend,
+          threshold: Math.max(0.35, Number((st.aiThresh - 0.15).toFixed(2))),
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        setAiStatus(data.error || "Scene detect failed", "err");
+        return;
+      }
+      detectScanId = String(data.scan_id || "");
+      detectItems = Array.isArray(data.items) ? data.items : [];
+      detectIsClickLookup = false;
+      detectShowOverlay = true;
+      detectHoverId = -1;
+      detectSelectedId = detectItems.length ? Number(detectItems[0].id) : -1;
+      syncDetectBar();
+      scheduleRender();
+      const sec = ((data.ms || 0) / 1000).toFixed(1);
+      if (!detectItems.length) {
+        setAiStatus(`0 SAM-verified objects (tested ${data.candidates_tested || 0} in ${sec}s) — lower Sure or try Smart (Qwen)`, "err");
+      } else {
+        const bTag = data.backend === "qwenvl" ? "Qwen3-VL" : "Florence-2";
+        setAiStatus(`✓ ${detectItems.length} SAM-verified labels via ${bTag} (${sec}s) — click any label to mask or copy`, "ok");
+      }
+    } catch (err) {
+      setAiStatus(`Detect error: ${err.message}`, "err");
+    } finally {
+      btnDetectScene.textContent = "🔍 Detect";
+      setAiBusy(false);
+    }
+  }
+
+  async function runNameClickAt(ix, iy) {
+    if (st.aiBusy || !frameReady) return;
+    nameClickMode = false;
+    btnNameClick.classList.remove("active");
+    stage.style.cursor = st.tool === "hand" ? "grab" : "crosshair";
+    const bkLabel = detectBackend === "qwenvl" ? "Qwen3-VL" : "Florence-2";
+    setAiBusy(true);
+    btnNameClick.textContent = "⏳ Naming...";
+    setAiStatus(`Reverse-naming clicked object with ${bkLabel} + SAM 3...`, "busy");
+    try {
+      const resp = await api.fetchApi("/frame_mask_editor/name_click", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          node_id: nodeId,
+          wired,
+          media_file: mediaFile || "",
+          source_mode: sourceMode || "input folder",
+          frame_index: curFrame,
+          x: ix,
+          y: iy,
+          backend: detectBackend,
+          threshold: Math.max(0.30, Number((st.aiThresh - 0.20).toFixed(2))),
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        setAiStatus(data.error || "Name Click failed", "err");
+        return;
+      }
+      detectScanId = String(data.scan_id || "");
+      detectItems = Array.isArray(data.items) ? data.items : [];
+      detectIsClickLookup = true;
+      detectShowOverlay = true;
+      detectHoverId = -1;
+      detectSelectedId = detectItems.length ? Number(detectItems[0].id) : -1;
+      if (detectItems.length) {
+        inpFind.value = detectItems[0].label;
+      }
+      syncDetectBar();
+      scheduleRender();
+      const sec = ((data.ms || 0) / 1000).toFixed(1);
+      if (!detectItems.length) {
+        setAiStatus(`No matching SAM text name found (${sec}s) — try Smart (Qwen) or lower Sure`, "err");
+      } else {
+        const best = detectItems[0];
+        const top3 = detectItems.slice(0, 3).map((it) => `"${it.label}" ${Math.round(it.score * 100)}%`).join(" · ");
+        setAiStatus(`🏷 Best SAM match: ${top3} (${sec}s) — click pill to mask or +Track`, "ok");
+      }
+    } catch (err) {
+      setAiStatus(`Name Click error: ${err.message}`, "err");
+    } finally {
+      btnNameClick.textContent = "🏷 Name";
+      setAiBusy(false);
+    }
   }
 
   async function applyPngMaskBlob(blob, mode) {
@@ -2744,8 +3055,8 @@ function openPrecisionMaskEditor({
           keyframe_masks: finalKfMap,
           exclude_masks: finalExcMap,
           empty_frames: formatEmptyFramesSet(emptyFramesSet),
-          track_new_prompt: trackNewPrompt || "",
-          exclude_prompt: excludePrompt || "",
+          track_new_prompt: curTrackPrompt || "",
+          exclude_prompt: curExcPrompt || "",
           exclude_mode: curExcludeMode,
           track_det_threshold: Number(trackDetThreshold ?? 0.45),
           max_objects: Number(maxObjects ?? 12),
@@ -2843,6 +3154,20 @@ function openPrecisionMaskEditor({
       const parts = [];
       if (d.sam3_ready) parts.push(d.has_sam3_wired ? "SAM 3 Wired" : "SAM 3 Auto");
       if (d.bg_ready) parts.push("BiRefNet Ready");
+      if (d.scene_detect) {
+        const sd = d.scene_detect;
+        if (sd.default_backend && sd.default_backend !== "none") {
+          detectBackend = sd.default_backend;
+          selDetectBackend.value = detectBackend;
+        }
+        const optF2 = selDetectBackend.querySelector('option[value="florence2"]');
+        const optQw = selDetectBackend.querySelector('option[value="qwenvl"]');
+        if (optF2) optF2.disabled = !sd.florence2_ready;
+        if (optQw) optQw.disabled = !sd.qwenvl_ready;
+        if (!sd.florence2_ready && !sd.qwenvl_ready) {
+          btnDetectScene.title = "No Florence-2 or Qwen3-VL model found under ComfyUI/models/LLM/.";
+        }
+      }
       if (d.has_track_cache && Array.isArray(d.track_objects) && d.track_objects.length) {
         trackedObjects = d.track_objects;
         selectedObjIds = parseIdFilterStr(trackObjectIds, trackedObjects);
@@ -2857,7 +3182,147 @@ function openPrecisionMaskEditor({
     }
   })();
 
-  aiBar.append(btnAiSign, inpFind, btnFind, lAiThr.el, btnAiPickMode, aiSep1, btnSubj, btnBg, btnFreeVram, aiStatusEl);
+  aiBar.append(btnAiSign, inpFind, btnFind, lAiThr.el, btnAiPickMode, aiSep1, selDetectBackend, btnDetectScene, btnNameClick, aiSepDetect, btnSubj, btnBg, btnFreeVram, aiStatusEl);
+
+  // --- Contextual SAM-Verified Detected Object Labels Bar ---
+  const detectBar = document.createElement("div");
+  detectBar.className = "fme-detect-bar hidden";
+
+  const detectBarLbl = document.createElement("span");
+  detectBarLbl.style.cssText = "font-weight:700;color:#7dd3fc;white-space:nowrap;";
+  detectBarLbl.textContent = "SAM Labels:";
+
+  const detectPillsWrap = document.createElement("div");
+  detectPillsWrap.className = "fme-kf-chips";
+
+  const getSelectedDetectItem = () => {
+    if (!detectItems.length) return null;
+    const hit = detectItems.find((it) => Number(it.id) === detectSelectedId);
+    return hit || detectItems[0];
+  };
+
+  const btnDetUseFind = document.createElement("button");
+  btnDetUseFind.type = "button";
+  btnDetUseFind.className = "fme-m-btn";
+  btnDetUseFind.textContent = "→ Find";
+  btnDetUseFind.title = "Put the selected SAM-verified label into the SAM 3 Find box and run text find.";
+  btnDetUseFind.onclick = () => {
+    const it = getSelectedDetectItem();
+    if (!it) return;
+    inpFind.value = it.label;
+    runSam3TextFind();
+  };
+
+  const btnDetAddTrack = document.createElement("button");
+  btnDetAddTrack.type = "button";
+  btnDetAddTrack.className = "fme-m-btn track";
+  btnDetAddTrack.textContent = "+ Track";
+  btnDetAddTrack.title = "Add the selected SAM-verified label to Auto-detect / Video Track Prompt (saved when you click Save Mask).";
+  btnDetAddTrack.onclick = () => {
+    const it = getSelectedDetectItem();
+    if (!it) return;
+    curTrackPrompt = appendCommaTerm(curTrackPrompt, it.label);
+    curVideoMode = "sam3_track_video";
+    editedMasksSinceTrack = true;
+    syncModalMode();
+    setAiStatus(`Added "${it.label}" to Track Prompt (${curTrackPrompt})`, "ok");
+  };
+
+  const btnDetAddExc = document.createElement("button");
+  btnDetAddExc.type = "button";
+  btnDetAddExc.className = "fme-m-btn";
+  btnDetAddExc.textContent = "− Exc";
+  btnDetAddExc.title = "Add the selected SAM-verified label to Exclude Distractor Prompt (saved when you click Save Mask).";
+  btnDetAddExc.onclick = () => {
+    const it = getSelectedDetectItem();
+    if (!it) return;
+    curExcPrompt = appendCommaTerm(curExcPrompt, it.label);
+    editedMasksSinceTrack = true;
+    setAiStatus(`Added "${it.label}" to Exclude Prompt (${curExcPrompt})`, "ok");
+  };
+
+  const btnDetToggleOv = document.createElement("button");
+  btnDetToggleOv.type = "button";
+  btnDetToggleOv.className = "fme-m-btn active";
+  btnDetToggleOv.textContent = "👁 Labels";
+  btnDetToggleOv.title = "Show or hide the floating object names & boxes on the canvas.";
+  btnDetToggleOv.onclick = () => {
+    detectShowOverlay = !detectShowOverlay;
+    btnDetToggleOv.classList.toggle("active", detectShowOverlay);
+    scheduleRender();
+  };
+
+  const btnDetClear = document.createElement("button");
+  btnDetClear.type = "button";
+  btnDetClear.className = "fme-m-btn";
+  btnDetClear.textContent = "✕";
+  btnDetClear.title = "Clear detected object labels overlay.";
+  btnDetClear.onclick = () => clearSceneDetections(true);
+
+  detectBar.append(detectBarLbl, detectPillsWrap, btnDetUseFind, btnDetAddTrack, btnDetAddExc, btnDetToggleOv, btnDetClear);
+
+  function syncDetectBar() {
+    const show = detectItems.length > 0;
+    detectBar.classList.toggle("hidden", !show);
+    if (!show) return;
+    detectBarLbl.textContent = detectIsClickLookup
+      ? `Click Match (${detectItems.length}):`
+      : `SAM Labels (${detectItems.length}):`;
+    btnDetToggleOv.classList.toggle("active", detectShowOverlay);
+    btnDetAddTrack.style.display = totalFrames > 1 ? "inline-flex" : "none";
+    btnDetAddExc.style.display = totalFrames > 1 ? "inline-flex" : "none";
+
+    detectPillsWrap.innerHTML = "";
+    detectItems.forEach((it) => {
+      const iid = Number(it.id);
+      const col = ID_PALETTE_HEX[iid % ID_PALETTE_HEX.length];
+      const pill = document.createElement("span");
+      pill.className = "fme-det-pill" + (iid === detectSelectedId ? " selected" : "");
+      const aliasStr = Array.isArray(it.aliases) && it.aliases.length
+        ? `\nAlso matches: ${it.aliases.map((a) => `${a.label} (${Math.round(a.score * 100)}%)`).join(", ")}`
+        : "";
+      const recStr = typeof it.click_recall === "number" ? ` · Covers ${Math.round(it.click_recall * 100)}% of click` : "";
+      pill.title = `SAM 3 verified "${it.label}" (${Math.round((it.score || 0) * 100)}%${it.count > 1 ? ` · ${it.count} instances` : ""}${recStr})${aliasStr}\nLMB: apply mask (${st.aiSign === "sub" ? "−" : "+"}) · Shift+LMB: subtract · Click ↗ to copy name only`;
+
+      const dot = document.createElement("span");
+      dot.className = "ddot";
+      dot.style.background = col;
+      const lbl = document.createElement("span");
+      lbl.textContent = it.label;
+      const sc = document.createElement("span");
+      sc.className = "dscore";
+      sc.textContent = `${Math.round((it.score || 0) * 100)}%${it.count > 1 ? ` ×${it.count}` : ""}`;
+      const copyBtn = document.createElement("span");
+      copyBtn.className = "dcopy";
+      copyBtn.textContent = "↗";
+      copyBtn.title = `Copy exact SAM label "${it.label}" to Find box without masking yet`;
+      copyBtn.onclick = (e) => {
+        e.stopPropagation();
+        detectSelectedId = iid;
+        inpFind.value = it.label;
+        syncDetectBar();
+        setAiStatus(`Selected exact SAM label "${it.label}" — click Find, +Track, or −Exc`, "ok");
+        scheduleRender();
+      };
+
+      pill.onmouseenter = () => {
+        detectHoverId = iid;
+        scheduleRender();
+      };
+      pill.onmouseleave = () => {
+        if (detectHoverId === iid) {
+          detectHoverId = -1;
+          scheduleRender();
+        }
+      };
+      pill.onclick = (e) => {
+        e.stopPropagation();
+        applyDetectedItemMask(it, e.shiftKey ? "sub" : null);
+      };
+      pill.append(dot, lbl, sc, copyBtn);
+      detectPillsWrap.appendChild(pill);
+    });
+  }
 
   // --- Contextual LAB Color Wand (W) & Smart Color Brush (C) Sub-Bar ---
   const labBar = document.createElement("div");
@@ -3392,7 +3857,7 @@ function openPrecisionMaskEditor({
   polishBar.append(polishSel, btnPolishRefresh, lWipe.el, btnPolishApply, btnPolishClose, polishHint);
 
   body.append(toolBar, stage, side);
-  overlay.append(topBar, aiBar, samBar, polishBar, labBar, body, objBar, kfBar);
+  overlay.append(topBar, aiBar, detectBar, samBar, polishBar, labBar, body, objBar, kfBar);
   document.body.appendChild(overlay);
 
   function selectTool(id) {
@@ -3796,7 +4261,10 @@ function openPrecisionMaskEditor({
     // Stage badge indicator (DOM-diffed so mousemove never triggers style/layout recalc!)
     let bCls = "fme-stage-badge";
     let bTxt = "";
-    if (polishActive && polishHasResult) {
+    if (nameClickMode) {
+      bCls = "fme-stage-badge detect";
+      bTxt = "🏷 NAME CLICK MODE — Click any object/bead/patch to discover its exact SAM 3 label · Esc to cancel";
+    } else if (polishActive && polishHasResult) {
       bCls = "fme-stage-badge polish";
       bTxt = `✨ POLISH SPLIT (${polishEdgeRefine}) — Left: Raw · Right: Polished`;
     } else if (curVideoMode === "sam3_track_video" && emptyFramesSet.has(curFrame)) {
@@ -3983,6 +4451,87 @@ function openPrecisionMaskEditor({
 
     viewCtx.restore();
 
+    // Draw SAM-Verified Floating Object Boxes & Crisp Screen-Space Label Pills
+    detectPillHitRects = [];
+    if (detectShowOverlay && detectItems.length > 0 && imgObj) {
+      viewCtx.save();
+      const placedRects = [];
+      // Draw larger/parent boxes first, smaller specific props last so small pills render on top
+      const drawOrder = detectItems
+        .slice()
+        .sort((a, b) => (b.area_frac || 0) - (a.area_frac || 0));
+
+      drawOrder.forEach((it) => {
+        const iid = Number(it.id);
+        const col = ID_PALETTE_HEX[iid % ID_PALETTE_HEX.length];
+        const isHi = iid === detectHoverId || iid === detectSelectedId;
+        const [bx0, by0, bx1, by1] = it.bbox || [0, 0, 0, 0];
+        const sx0 = st.panX + bx0 * st.zoom;
+        const sy0 = st.panY + by0 * st.zoom;
+        const sw = Math.max(4, (bx1 - bx0) * st.zoom);
+        const sh = Math.max(4, (by1 - by0) * st.zoom);
+
+        // Bounding box outline
+        viewCtx.strokeStyle = col;
+        viewCtx.lineWidth = isHi ? 2.2 : 1.25;
+        viewCtx.globalAlpha = isHi ? 0.96 : 0.62;
+        if (!isHi) viewCtx.setLineDash([5, 4]);
+        else viewCtx.setLineDash([]);
+        viewCtx.strokeRect(sx0, sy0, sw, sh);
+        if (isHi) {
+          viewCtx.fillStyle = col;
+          viewCtx.globalAlpha = 0.12;
+          viewCtx.fillRect(sx0, sy0, sw, sh);
+        }
+        viewCtx.setLineDash([]);
+        viewCtx.globalAlpha = 1.0;
+
+        // Floating pill directly above the object anchor
+        const [ax, ay] = it.anchor || [(bx0 + bx1) * 0.5, by0];
+        const labelTxt = `${it.label} ${Math.round((it.score || 0) * 100)}%`;
+        viewCtx.font = isHi ? "700 11.5px Inter, sans-serif" : "600 11px Inter, sans-serif";
+        const tw = viewCtx.measureText(labelTxt).width;
+        const pw = Math.ceil(tw + 20);
+        const ph = 20;
+        let px = clamp(Math.round(st.panX + ax * st.zoom - pw * 0.5), 8, Math.max(8, r.width - pw - 8));
+        let py = clamp(Math.round(st.panY + ay * st.zoom - ph - 6), 28, Math.max(28, r.height - ph - 8));
+
+        // Anti-overlap nudge so nearby pills remain cleanly readable & clickable
+        for (let tries = 0; tries < 6; tries++) {
+          const hit = placedRects.some(
+            (pr) => px < pr.x + pr.w + 4 && px + pw + 4 > pr.x && py < pr.y + pr.h + 3 && py + ph + 3 > pr.y
+          );
+          if (!hit) break;
+          py = py - (ph + 4) >= 28 ? py - (ph + 4) : py + (ph + 4);
+        }
+        placedRects.push({ x: px, y: py, w: pw, h: ph });
+        detectPillHitRects.push({ id: iid, x: px, y: py, w: pw, h: ph });
+
+        // Pill background + colored accent dot + text
+        viewCtx.fillStyle = isHi ? "rgba(10, 26, 36, 0.96)" : "rgba(8, 16, 22, 0.88)";
+        viewCtx.strokeStyle = col;
+        viewCtx.lineWidth = isHi ? 1.8 : 1.15;
+        viewCtx.beginPath();
+        viewCtx.roundRect(px, py, pw, ph, 5);
+        viewCtx.fill();
+        viewCtx.stroke();
+
+        viewCtx.fillStyle = col;
+        viewCtx.beginPath();
+        viewCtx.arc(px + 8, py + ph * 0.5, 3.2, 0, Math.PI * 2);
+        viewCtx.fill();
+
+        viewCtx.fillStyle = isHi ? "#ffffff" : "#e6f5fa";
+        viewCtx.textAlign = "left";
+        viewCtx.textBaseline = "middle";
+        viewCtx.fillText(labelTxt, px + 15, py + ph * 0.5 + 0.5);
+      });
+
+      viewCtx.textAlign = "start";
+      viewCtx.textBaseline = "alphabetic";
+      viewCtx.restore();
+    }
+
     // Draw live Brush / Eraser / Smart Color Brush cursor ring (+ Alt+RMB size/softness HUD)
     const showBrushRing =
       isBrushAdjust ||
@@ -4102,6 +4651,36 @@ function openPrecisionMaskEditor({
       stage.setPointerCapture(e.pointerId);
       stage.style.cursor = "grabbing";
       return;
+    }
+
+    // One-shot Click-to-Name reverse SAM lookup mode
+    if (nameClickMode && e.button === 0) {
+      if (p.x >= 0 && p.y >= 0 && p.x < imgW && p.y < imgH) {
+        runNameClickAt(p.x, p.y);
+      }
+      return;
+    }
+
+    // Direct click on a floating SAM-Verified object label pill on canvas
+    if (detectShowOverlay && detectPillHitRects.length > 0 && (e.button === 0 || e.button === 2)) {
+      for (let i = detectPillHitRects.length - 1; i >= 0; i--) {
+        const pr = detectPillHitRects[i];
+        if (p.sx >= pr.x && p.sx <= pr.x + pr.w && p.sy >= pr.y && p.sy <= pr.y + pr.h) {
+          const item = detectItems.find((it) => Number(it.id) === pr.id);
+          if (item) {
+            if (e.button === 2 || e.altKey) {
+              detectSelectedId = pr.id;
+              inpFind.value = item.label;
+              syncDetectBar();
+              setAiStatus(`Copied exact SAM label "${item.label}" to Find box`, "ok");
+              scheduleRender();
+            } else {
+              applyDetectedItemMask(item, e.shiftKey ? "sub" : null);
+            }
+            return;
+          }
+        }
+      }
     }
 
     if (st.tool === "sampick") {
@@ -4266,6 +4845,19 @@ function openPrecisionMaskEditor({
         strokeSegment(lastImgPt, { x: p.x, y: p.y }, strokeIsErase);
         lastImgPt = { x: p.x, y: p.y };
       }
+    } else if (detectShowOverlay && detectPillHitRects.length > 0 && !st.spaceDown && !nameClickMode) {
+      let hitId = -1;
+      for (let i = detectPillHitRects.length - 1; i >= 0; i--) {
+        const pr = detectPillHitRects[i];
+        if (p.sx >= pr.x && p.sx <= pr.x + pr.w && p.sy >= pr.y && p.sy <= pr.y + pr.h) {
+          hitId = pr.id;
+          break;
+        }
+      }
+      if (hitId !== detectHoverId) {
+        detectHoverId = hitId;
+        stage.style.cursor = hitId >= 0 ? "pointer" : (st.tool === "hand" ? "grab" : "crosshair");
+      }
     }
     scheduleRender();
   });
@@ -4372,9 +4964,16 @@ function openPrecisionMaskEditor({
     else if (e.key === "Enter" && st.tool === "poly" && polyPts.length >= 3) { e.preventDefault(); commitPolygon(e.shiftKey ? "sub" : st.opMode); }
     else if (e.key === "Backspace" && st.tool === "poly" && polyPts.length) { e.preventDefault(); polyPts.pop(); if (!polyPts.length) polyBar.classList.add("hidden"); renderViewport(); }
     else if (e.key === "Escape") {
-      if (samPosPins.length || samNegPins.length) { clearSamMultiPins(true); }
+      if (nameClickMode) {
+        nameClickMode = false;
+        btnNameClick.classList.remove("active");
+        stage.style.cursor = st.tool === "hand" ? "grab" : "crosshair";
+        scheduleRender();
+      }
+      else if (samPosPins.length || samNegPins.length) { clearSamMultiPins(true); }
       else if (polishActive) { btnPolishClose.click(); }
       else if (polyPts.length) { polyPts = []; polyBar.classList.add("hidden"); renderViewport(); }
+      else if (detectItems.length) { clearSceneDetections(true); }
       else cleanup();
     }
   };
@@ -4428,6 +5027,8 @@ function openPrecisionMaskEditor({
         excludeMode: curExcludeMode,
         videoMode: curVideoMode,
         trackObjectIds: outObjIds,
+        trackNewPrompt: curTrackPrompt,
+        excludePrompt: curExcPrompt,
         trackedObjects,
         frameIndex: anchorFrame,
         width: imgW,
@@ -5718,12 +6319,20 @@ function buildFrameMaskPanel(node) {
         excludeMode,
         videoMode,
         trackObjectIds,
+        trackNewPrompt: savedTrackPrompt,
+        excludePrompt: savedExcPrompt,
         trackedObjects,
         frameIndex,
       }) => {
         setWidgetValue(node, wFrame, frameIndex);
         if (typeof videoMode === "string" && (videoMode === "single_seed_frame" || videoMode === "sam3_track_video")) {
           setWidgetValue(node, wVideoMode, videoMode);
+        }
+        if (typeof savedTrackPrompt === "string") {
+          setWidgetValue(node, wTrackPrompt, savedTrackPrompt);
+        }
+        if (typeof savedExcPrompt === "string") {
+          setWidgetValue(node, wExcPrompt, savedExcPrompt);
         }
         if (keyframeMasks && typeof keyframeMasks === "object") {
           setKfMap(keyframeMasks);
