@@ -1,8 +1,13 @@
-# ComfyUI-FrameMaskEditor (v3.2.0)
+# ComfyUI-FrameMaskEditor (v3.3.0)
 
-An AusBoss-styled **Frame Selector, Precision VFX Mask Editor & Dynamic SAM 3.1 Multi-Keyframe Video Tracker** custom node for ComfyUI — engineered for `SeCVideoSegmentation` (`input_mask` + `annotation_frame_idx`), **MatAnyone 2** fine-strand matting, and studio-grade standalone dynamic video masking with zero extra pip dependencies.
+An AusBoss-styled **Frame Selector, Precision VFX Mask Editor, SAM-Verified Scene Object Detector & Dynamic SAM 3.1 Multi-Keyframe Video Tracker** custom node for ComfyUI — engineered for `SeCVideoSegmentation` (`input_mask` + `annotation_frame_idx`), **MatAnyone 2** fine-strand matting, and studio-grade standalone dynamic video masking with zero extra pip dependencies.
 
-## Latest in v3.2.0
+## Latest in v3.3.0
+1. **SAM-Verified Scene Object Detection (`🔍 Detect` in Modal — `scene_detect.py`):** Inspects the active frame with your choice of local vision backend (**`⚡ Fast (F2)`** `Florence-2-large-ft` via native ModelPatcher or **`🧠 Smart (Qwen)`** `Qwen3-VL-8B-Instruct` 4-bit NF4 with automatic unload before SAM 3) and immediately tests and scores every candidate phrase against **SAM 3** using the cached frame vision backbone. Only exact phrases SAM 3 recognizes are displayed as interactive floating canvas pills (`label · score`).
+2. **Click-to-Name Reverse Lookup (`🏷 Name` Tool):** Click any detail on the canvas to run a SAM 3 point-pick, crop around the object, query the VLM for candidate descriptors, and rank the exact highest-scoring SAM 3 label by recall, IoU, and SAM confidence — then apply the cached mask (`<20 ms`) or send the verified phrase directly into **Text Find / SAM 3 Video Track**.
+3. **3 New Server Routes & Unified VRAM Cleanup:** Added `POST /frame_mask_editor/detect_scene`, `POST /frame_mask_editor/name_click`, and `POST /frame_mask_editor/detect_mask`, exposed backend discovery in `/ai_status`, and hooked Florence-2 / Qwen3-VL cleanup into `🧹 VRAM`.
+
+## Previous Release (v3.2.0)
 1. **One-Click Selective Input Video Refresh (`↻ Refresh` on Node Card & `↻ Video` in Modal):** Queues **only** the upstream `images` (and optional `mask`) chain directly into this `FrameMaskEditor` node (`OUTPUT_NODE = True`, resolving KJNodes `GetNode`/`SetNode` virtual links automatically) without triggering downstream samplers, video trackers, or render outputs.
 2. **Instant Cache-Only Fast Path:** Forces lightweight `single_seed_frame` + `edge_refine = none` execution during refresh, omits heavy `sam3_model`/`sam3_clip` loaders while preserving already-cached SAM 3 pointers in `_LIVE_NODE_CACHE`, bumps a per-node `/frame_mask_editor/prepare_refresh` nonce in `IS_CHANGED`, and automatically updates live preview frames, frame count, and modal scrubber bounds.
 3. **Auto-Queue Prompt on Editor Open:** Clicking **Open Mask Editor** on an uncached wired video now offers one-click upstream video caching before opening the modal instead of blocking with a dead-end alert.

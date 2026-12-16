@@ -31,6 +31,24 @@ except Exception:
     PromptServer = None
 
 
+try:
+    from .scene_detect import (
+        free_scene_detect_vram,
+        get_cached_detect_mask,
+        get_scene_detect_status,
+        run_name_click_sam3,
+        run_scene_detect_sam3,
+    )
+except Exception:
+    from scene_detect import (
+        free_scene_detect_vram,
+        get_cached_detect_mask,
+        get_scene_detect_status,
+        run_name_click_sam3,
+        run_scene_detect_sam3,
+    )
+
+
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".gif"}
 MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS
@@ -903,6 +921,11 @@ def _free_ai_vram(sam3_model=None, sam3_clip=None) -> list[str]:
 
     for name, (_, bg_model) in list(_BG_MODEL_CACHE.items()):
         _try_unload(getattr(bg_model, "patcher", None), f"bg:{name}")
+
+    try:
+        freed.extend(free_scene_detect_vram())
+    except Exception:
+        pass
 
     return freed
 
@@ -3053,6 +3076,7 @@ def _register_routes():
             "track_objects": track_objs,
             "track_frame_count": track_fc,
             "has_track_cache": bool(tc is not None and track_fc > 0),
+            "scene_detect": get_scene_detect_status(),
         })
 
     @routes.get("/frame_mask_editor/media_info")
@@ -3203,6 +3227,128 @@ def _register_routes():
                 "X-FME-Score": f"{score:.2f}",
                 "X-FME-Ms": str(ms),
             },
+        )
+
+    @routes.post("/frame_mask_editor/detect_scene")
+    async def fme_detect_scene(request):
+        import asyncio
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400)
+
+        node_id = _safe_id(payload.get("node_id", "0"))
+        use_wired = bool(payload.get("wired", False))
+        media_file = str(payload.get("media_file", ""))
+        source_mode = str(payload.get("source_mode", "input folder"))
+        frame_index = int(payload.get("frame_index", 0) or 0)
+        backend = str(payload.get("backend", "auto") or "auto")
+        threshold = float(payload.get("threshold", 0.45) or 0.45)
+
+        rgb_u8 = _resolve_route_frame_u8(node_id, use_wired, media_file, source_mode, frame_index)
+        if rgb_u8 is None:
+            return web.json_response({"ok": False, "error": "Frame not available — run once or load media"}, status=404)
+
+        detector = _core_node("SAM3_Detect")
+        if detector is None or not hasattr(detector, "execute"):
+            return web.json_response({"ok": False, "error": "ComfyUI built-in SAM3_Detect node not found"}, status=500)
+
+        def _work():
+            with _AI_LOCK:
+                model, clip = _resolve_sam3_models(node_id, need_clip=True, allow_autoload=True)
+                return run_scene_detect_sam3(
+                    rgb_u8=rgb_u8,
+                    backend=backend,
+                    threshold=threshold,
+                    sam3_model=model,
+                    sam3_clip=clip,
+                    sam3_core_detect_fn=detector.execute,
+                    prepare_work_frame_fn=_prepare_sam3_work_frame,
+                    frame_digest_fn=_frame_digest,
+                    vision_cache_ctx=_sam3_vision_cached,
+                    expand_text_fn=_expand_sam3_text,
+                    encode_text_fn=_sam3_encode_text,
+                )
+
+        try:
+            loop = asyncio.get_running_loop()
+            res = await loop.run_in_executor(None, _work)
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=500)
+        return web.json_response(res)
+
+    @routes.post("/frame_mask_editor/name_click")
+    async def fme_name_click(request):
+        import asyncio
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400)
+
+        node_id = _safe_id(payload.get("node_id", "0"))
+        use_wired = bool(payload.get("wired", False))
+        media_file = str(payload.get("media_file", ""))
+        source_mode = str(payload.get("source_mode", "input folder"))
+        frame_index = int(payload.get("frame_index", 0) or 0)
+        backend = str(payload.get("backend", "auto") or "auto")
+        threshold = float(payload.get("threshold", 0.45) or 0.45)
+        try:
+            click_x = float(payload.get("x"))
+            click_y = float(payload.get("y"))
+        except Exception:
+            return web.json_response({"ok": False, "error": "Missing click x/y coordinates"}, status=400)
+
+        rgb_u8 = _resolve_route_frame_u8(node_id, use_wired, media_file, source_mode, frame_index)
+        if rgb_u8 is None:
+            return web.json_response({"ok": False, "error": "Frame not available — run once or load media"}, status=404)
+
+        detector = _core_node("SAM3_Detect")
+        if detector is None or not hasattr(detector, "execute"):
+            return web.json_response({"ok": False, "error": "ComfyUI built-in SAM3_Detect node not found"}, status=500)
+
+        def _work():
+            with _AI_LOCK:
+                model, clip = _resolve_sam3_models(node_id, need_clip=True, allow_autoload=True)
+                return run_name_click_sam3(
+                    rgb_u8=rgb_u8,
+                    click_x=click_x,
+                    click_y=click_y,
+                    backend=backend,
+                    threshold=threshold,
+                    sam3_model=model,
+                    sam3_clip=clip,
+                    sam3_segment_points_fn=_sam3_segment_points,
+                    sam3_core_detect_fn=detector.execute,
+                    prepare_work_frame_fn=_prepare_sam3_work_frame,
+                    frame_digest_fn=_frame_digest,
+                    vision_cache_ctx=_sam3_vision_cached,
+                    expand_text_fn=_expand_sam3_text,
+                    encode_text_fn=_sam3_encode_text,
+                )
+
+        try:
+            loop = asyncio.get_running_loop()
+            res = await loop.run_in_executor(None, _work)
+        except Exception as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=500)
+        return web.json_response(res)
+
+    @routes.get("/frame_mask_editor/detect_mask")
+    async def fme_detect_mask(request):
+        scan_id = str(request.query.get("scan_id", "")).strip()
+        try:
+            item_id = int(request.query.get("item_id", "-1"))
+        except Exception:
+            return web.Response(status=400, text="Invalid item_id")
+        mask_u8 = get_cached_detect_mask(scan_id, item_id)
+        if mask_u8 is None:
+            return web.Response(status=404, text="Detection scan expired — click Detect again")
+        buf = io.BytesIO()
+        Image.fromarray(mask_u8, mode="L").save(buf, format="PNG", compress_level=1)
+        return web.Response(
+            body=buf.getvalue(),
+            content_type="image/png",
+            headers={"Cache-Control": "no-store"},
         )
 
     @routes.post("/frame_mask_editor/birefnet_pick")
