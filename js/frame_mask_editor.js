@@ -5200,7 +5200,111 @@ const NODE_DEFAULTS = {
   track_object_ids: "",
   temporal_smooth: 0,
   exclude_mode: "track_distractor_safe",
+  wired_outputs: "",
 };
+
+/**
+ * Inspect live LiteGraph links out of a FrameMaskEditor node (following Reroute,
+ * bypassed pass-through nodes, and KJ SetNode -> GetNode virtual links) and return
+ * a canonical sorted string like "1", "1,7", or "none" for cache-safe lazy output
+ * allocation in Python.
+ */
+function computeActiveWiredOutputs(node) {
+  const outs = node?.outputs;
+  const graph = node?.graph || app?.graph;
+  if (!Array.isArray(outs) || !outs.length) return "";
+  if (!graph) return "";
+
+  const linksMap = graph.links || {};
+  const allNodes = graph._nodes || graph.nodes || [];
+  const getLink = (lid) => {
+    if (lid === null || lid === undefined) return null;
+    if (typeof linksMap.get === "function") return linksMap.get(lid) || null;
+    return linksMap[lid] || linksMap[String(lid)] || null;
+  };
+  const getNodeById = (nid) => {
+    if (typeof graph.getNodeById === "function") return graph.getNodeById(nid);
+    return allNodes.find((n) => String(n?.id) === String(nid)) || null;
+  };
+
+  const hasActiveConsumerFromNode = (startNode, visited) => {
+    if (!startNode) return false;
+    const key = String(startNode.id);
+    if (visited.has(key)) return false;
+    visited.add(key);
+
+    // mode === 2 is LiteGraph NEVER (muted)
+    if (startNode.mode === 2) return false;
+
+    const nType = String(startNode.type || startNode.comfyClass || "");
+
+    // Virtual SetNode -> resolve matching GetNode(s) by variable name
+    if (nType === "SetNode") {
+      const varName = String(startNode.widgets?.[0]?.value ?? startNode.widgets_values?.[0] ?? "");
+      if (!varName) return true;
+      for (const candidate of allNodes) {
+        if (!candidate || candidate.mode === 2) continue;
+        const cType = String(candidate.type || candidate.comfyClass || "");
+        if (cType !== "GetNode") continue;
+        const cVar = String(candidate.widgets?.[0]?.value ?? candidate.widgets_values?.[0] ?? "");
+        if (cVar !== varName) continue;
+        if (hasActiveConsumerFromOutputs(candidate, visited)) return true;
+      }
+      return false;
+    }
+
+    // Pass-through nodes (Reroute or mode === 4 bypassed): continue walking outputs
+    if (nType === "Reroute" || nType === "RerouteNode" || startNode.mode === 4) {
+      return hasActiveConsumerFromOutputs(startNode, visited);
+    }
+
+    return true;
+  };
+
+  const hasActiveConsumerFromOutputs = (srcNode, visited) => {
+    const srcOuts = srcNode?.outputs;
+    if (!Array.isArray(srcOuts)) return false;
+    for (const o of srcOuts) {
+      const oLinks = o?.links;
+      if (!Array.isArray(oLinks) || !oLinks.length) continue;
+      for (const lid of oLinks) {
+        const lk = getLink(lid);
+        if (!lk) continue;
+        const tgt = getNodeById(lk.target_id);
+        if (hasActiveConsumerFromNode(tgt, visited)) return true;
+      }
+    }
+    return false;
+  };
+
+  const activeSlots = [];
+  for (let slotIdx = 0; slotIdx < outs.length; slotIdx++) {
+    const oLinks = outs[slotIdx]?.links;
+    if (!Array.isArray(oLinks) || !oLinks.length) continue;
+    let active = false;
+    const visited = new Set([String(node.id)]);
+    for (const lid of oLinks) {
+      const lk = getLink(lid);
+      if (!lk) continue;
+      const tgt = getNodeById(lk.target_id);
+      if (hasActiveConsumerFromNode(tgt, visited)) {
+        active = true;
+        break;
+      }
+    }
+    if (active) activeSlots.push(slotIdx);
+  }
+  return activeSlots.length ? activeSlots.join(",") : "none";
+}
+
+function syncWiredOutputsWidget(node) {
+  const w = node?.widgets?.find((x) => x?.name === "wired_outputs");
+  if (!w) return;
+  const next = computeActiveWiredOutputs(node);
+  if (typeof next === "string" && w.value !== next) {
+    w.value = next;
+  }
+}
 
 function buildFrameMaskPanel(node) {
   const getW = (name) => node.widgets?.find((w) => w.name === name);
@@ -5233,6 +5337,7 @@ function buildFrameMaskPanel(node) {
   const wTrackObjIds = getW("track_object_ids");
   const wTempSmooth = getW("temporal_smooth");
   const wExcMode = getW("exclude_mode");
+  const wWiredOutputs = getW("wired_outputs");
 
   [
     wSource, wFile, wFrame, wMaskFile, wCombine,
@@ -5241,6 +5346,7 @@ function buildFrameMaskPanel(node) {
     wVideoMode, wBirefModel, wFreeVram,
     wKfMasks, wTrackPrompt, wTrackThresh, wMaxObj, wDetInt,
     wEmptyFrames, wExcMasks, wExcPrompt, wTrackObjIds, wTempSmooth, wExcMode,
+    wWiredOutputs,
   ].forEach(hideRealWidget);
 
   const parseJsonMaskMap = (rawStr) => {
@@ -6364,6 +6470,7 @@ function buildFrameMaskPanel(node) {
 
   const syncUI = () => {
     sanitizeWidgets(node, NODE_DEFAULTS);
+    syncWiredOutputsWidget(node);
     const wired = isImagesWired();
     wiredBanner.style.display = wired ? "flex" : "none";
     wiredStatusLeft.classList.toggle("err", Boolean(meta.refreshErr));
@@ -6619,6 +6726,28 @@ function buildFrameMaskPanel(node) {
 // ---------------------------------------------------------------------------
 app.registerExtension({
   name: "FrameMaskEditor.AusBossUI",
+
+  setup() {
+    // Refresh hidden `wired_outputs` right before every queue so muting/unmuting
+    // downstream preview nodes or toggling Set/Get links always stays cache-coherent.
+    if (typeof app.graphToPrompt === "function" && !app._fmeWrappedGraphToPrompt) {
+      app._fmeWrappedGraphToPrompt = true;
+      const origGraphToPrompt = app.graphToPrompt.bind(app);
+      app.graphToPrompt = async function (...args) {
+        try {
+          const nodes = app.graph?._nodes || app.graph?.nodes || [];
+          for (const n of nodes) {
+            if (n && (n.type === "FrameMaskEditor" || n.comfyClass === "FrameMaskEditor")) {
+              syncWiredOutputsWidget(n);
+            }
+          }
+        } catch (err) {
+          console.warn("[FrameMaskEditor] Pre-prompt wired_outputs sync skipped:", err);
+        }
+        return origGraphToPrompt(...args);
+      };
+    }
+  },
 
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== "FrameMaskEditor") return;
