@@ -1477,8 +1477,10 @@ def _unpack_individual_sam3_masks(packed, n_frames: int, h: int, w: int) -> list
 def _compose_from_track_cache(
     cache_entry: dict,
     track_object_ids: str,
-) -> Tuple[np.ndarray, np.ndarray, list[Tuple[int, np.ndarray]]]:
-    """Assemble combined positive mask (T, H, W), exclude mask (T, H, W), and selected
+    keep_per_object: bool = True,
+    need_exclude_array: bool = True,
+) -> Tuple[np.ndarray, Optional[np.ndarray], list[Tuple[int, np.ndarray]]]:
+    """Assemble combined positive mask (T, H, W), optional exclude mask (T, H, W), and optional
     per-object unpacked list from bit-packed _LIVE_TRACK_CACHE in milliseconds (zero SAM 3 re-run)."""
     t_len = int(cache_entry["frame_count"])
     h = int(cache_entry["height"])
@@ -1492,15 +1494,24 @@ def _compose_from_track_cache(
         oid = int(o["id"])
         if oid in wanted:
             seq = _unpack_mask_seq(o["packed"], h, w)
-            pos = np.maximum(pos, seq)
-            selected_seqs.append((oid, seq))
+            np.maximum(pos, seq, out=pos)
+            if keep_per_object:
+                selected_seqs.append((oid, seq))
+            else:
+                del seq
 
     exc_packed = cache_entry.get("exclude_packed")
     if exc_packed is not None:
         exc = _unpack_mask_seq(exc_packed, h, w)
-        pos = np.clip(pos - exc, 0.0, 1.0)
-    else:
+        np.subtract(pos, exc, out=pos)
+        np.clip(pos, 0.0, 1.0, out=pos)
+        if not need_exclude_array:
+            del exc
+            exc = None
+    elif need_exclude_array:
         exc = np.zeros((t_len, h, w), dtype=np.float32)
+    else:
+        exc = None
 
     return pos, exc, selected_seqs
 
@@ -1898,6 +1909,80 @@ def _build_track_signature(
 # ---------------------------------------------------------------------------
 # Node: FrameMaskEditor (AusBoss-Styled Frame Selector + Precision Mask Editor)
 # ---------------------------------------------------------------------------
+
+_FME_OUTPUT_SLOT_NAMES = (
+    "image",
+    "mask",
+    "frame_index",
+    "original",
+    "width",
+    "height",
+    "prompt_image",
+    "mask_overlay",
+    "exclude_mask",
+    "id_preview",
+)
+_FME_ALL_OUTPUT_SLOTS = frozenset(range(len(_FME_OUTPUT_SLOT_NAMES)))
+_FME_HEAVY_OUTPUT_SLOTS = (0, 1, 3, 6, 7, 8, 9)
+
+
+def _parse_wired_outputs_str(raw: str) -> Optional[set[int]]:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return None
+    if s == "all":
+        return set(_FME_ALL_OUTPUT_SLOTS)
+    if s == "none":
+        return set()
+    out: set[int] = set()
+    for tok in re.split(r"[\s,;]+", s):
+        if not tok:
+            continue
+        try:
+            idx = int(tok)
+        except ValueError:
+            continue
+        if 0 <= idx < len(_FME_OUTPUT_SLOT_NAMES):
+            out.add(idx)
+    return out
+
+
+def _resolve_active_output_slots(
+    unique_id,
+    prompt,
+    wired_outputs: str = "",
+) -> set[int]:
+    """Return the exact output slot indices consumed by active downstream nodes.
+
+    - Uses ComfyUI's live `PROMPT` graph dict when available (already resolves
+      Reroute, GetNode/SetNode, and muted/bypassed nodes accurately).
+    - Falls back to the JS-synced `wired_outputs` string if `prompt` is absent.
+    - Falls back to all 10 slots for direct Python calls without graph metadata.
+    """
+    if isinstance(prompt, dict) and len(prompt) > 0 and unique_id is not None:
+        uid_str = str(unique_id)
+        found: set[int] = set()
+        for node_def in prompt.values():
+            if not isinstance(node_def, dict):
+                continue
+            ins = node_def.get("inputs")
+            if not isinstance(ins, dict):
+                continue
+            for val in ins.values():
+                if isinstance(val, (list, tuple)) and len(val) >= 2 and str(val[0]) == uid_str:
+                    try:
+                        slot = int(val[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 <= slot < len(_FME_OUTPUT_SLOT_NAMES):
+                        found.add(slot)
+        return found
+
+    parsed = _parse_wired_outputs_str(wired_outputs)
+    if parsed is not None:
+        return parsed
+    return set(_FME_ALL_OUTPUT_SLOTS)
+
 
 class FrameMaskEditor:
     CATEGORY = "Pose Track & Scale"
@@ -2366,9 +2451,22 @@ class FrameMaskEditor:
                         ),
                     },
                 ),
+                "wired_outputs": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": (
+                            "Internal auto-synced list of connected output slot "
+                            "indices (e.g. '1' or '1,7'). Managed automatically "
+                            "by the node UI so unwired video/preview outputs are "
+                            "skipped in sam3_track_video mode to save RAM."
+                        ),
+                    },
+                ),
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
+                "prompt": "PROMPT",
             },
         }
 
@@ -2409,6 +2507,7 @@ class FrameMaskEditor:
         track_object_ids="",
         temporal_smooth=0,
         exclude_mode="track_distractor_safe",
+        wired_outputs="",
         unique_id=None,
         **kwargs,
     ):
@@ -2419,7 +2518,7 @@ class FrameMaskEditor:
             f"{source_mode}|{media_file}|{frame_index}|{mask_file}|{video_mode}|{birefnet_model}|"
             f"{keyframe_masks}|{track_new_prompt}|{track_det_threshold}|{max_objects}|{detect_interval}|"
             f"{empty_frames}|{exclude_masks}|{exclude_prompt}|{track_object_ids}|{temporal_smooth}|{exclude_mode}|"
-            f"ref:{refresh_tok}".encode("utf-8")
+            f"wo:{wired_outputs}|ref:{refresh_tok}".encode("utf-8")
         )
         mpath = _resolve_mask_path(mask_file)
         if mpath and os.path.isfile(mpath):
@@ -2476,7 +2575,9 @@ class FrameMaskEditor:
         track_object_ids="",
         temporal_smooth=0,
         exclude_mode="track_distractor_safe",
+        wired_outputs="",
         unique_id=None,
+        prompt=None,
     ):
         nid = _safe_id(unique_id or "0")
         file_alpha_mask = None
@@ -2495,10 +2596,12 @@ class FrameMaskEditor:
                 if arr.ndim == 3:
                     arr = arr[None, ...]
                 total_frames = int(arr.shape[0])
+                h, w = int(arr.shape[1]), int(arr.shape[2])
                 idx = max(0, min(int(frame_index), total_frames - 1))
-                frames_u8_all = np.clip(arr[..., :3] * 255.0, 0, 255).astype(np.uint8)
+                frames_u8_all = np.empty((total_frames, h, w, 3), dtype=np.uint8)
+                for _ti in range(total_frames):
+                    frames_u8_all[_ti] = np.clip(arr[_ti, :, :, :3] * 255.0, 0.0, 255.0).astype(np.uint8)
                 rgb_u8 = frames_u8_all[idx]
-                h, w = int(rgb_u8.shape[0]), int(rgb_u8.shape[1])
 
                 prev_c = _LIVE_NODE_CACHE.get(nid) or {}
                 cache_entry = {
@@ -2582,8 +2685,13 @@ class FrameMaskEditor:
                     vid_u8 = frames_u8_all
                 else:
                     vid_bhwc = _load_all_video_frames_rgb(media_path)
-                    vid_u8 = np.clip(vid_bhwc.numpy() * 255.0, 0, 255).astype(np.uint8)
                     total_frames = int(vid_bhwc.shape[0])
+                    h, w = int(vid_bhwc.shape[1]), int(vid_bhwc.shape[2])
+                    _vid_np = vid_bhwc.numpy()
+                    vid_u8 = np.empty((total_frames, h, w, 3), dtype=np.uint8)
+                    for _ti in range(total_frames):
+                        vid_u8[_ti] = np.clip(_vid_np[_ti] * 255.0, 0.0, 255.0).astype(np.uint8)
+                    del _vid_np
                     idx = max(0, min(idx, total_frames - 1))
                     empty_set = _parse_empty_frames(empty_frames, total_frames)
 
@@ -2730,16 +2838,37 @@ class FrameMaskEditor:
                             "exclude_packed": None,
                         }
 
+                active_slots = _resolve_active_output_slots(unique_id, prompt, wired_outputs)
+                need_img = 0 in active_slots
+                need_mask = 1 in active_slots
+                need_orig = 3 in active_slots
+                need_prompt_img = 6 in active_slots
+                need_overlay = 7 in active_slots
+                need_exc_mask = 8 in active_slots
+                need_id_preview = 9 in active_slots
+
+                is_fill_paint = str(painted_area) == "fill"
+                need_img_compute = need_img and is_fill_paint
+                need_idp_compute = need_id_preview or (need_overlay and str(overlay_style) == "id_labels")
+                need_ov_compute = need_overlay and (str(overlay_style) != "id_labels")
+                need_fm = need_mask or need_img_compute or need_prompt_img or need_ov_compute
+                need_orig_f32 = need_img_compute or need_prompt_img or need_idp_compute or need_ov_compute
+
                 tracked_pos, tracked_exc, selected_obj_seqs = _compose_from_track_cache(
-                    track_entry, str(track_object_ids or "")
+                    track_entry,
+                    str(track_object_ids or ""),
+                    keep_per_object=need_idp_compute,
+                    need_exclude_array=(need_exc_mask or need_idp_compute),
                 )
                 if int(temporal_smooth) > 0:
-                    tracked_pos = _apply_temporal_smooth(tracked_pos, int(temporal_smooth), bool(sec_binarize))
-                    if float(tracked_exc.max()) > 1e-4:
+                    if need_fm:
+                        tracked_pos = _apply_temporal_smooth(tracked_pos, int(temporal_smooth), bool(sec_binarize))
+                    if tracked_exc is not None and float(tracked_exc.max()) > 1e-4:
                         tracked_exc = _apply_temporal_smooth(tracked_exc, int(temporal_smooth), True)
-                for ef in empty_set:
-                    if 0 <= ef < total_frames:
-                        tracked_pos[ef] = 0.0
+                if need_fm:
+                    for ef in empty_set:
+                        if 0 <= ef < total_frames:
+                            tracked_pos[ef] = 0.0
 
                 ui_objects = [
                     {
@@ -2751,63 +2880,107 @@ class FrameMaskEditor:
                     for o in (track_entry.get("objects") or [])
                 ]
 
-                out_imgs, out_origs, out_prompts, out_masks, out_overlays, out_excs, out_idps = (
-                    [], [], [], [], [], [], []
+                # Pre-allocate ONLY outputs consumed by active downstream nodes (no list + np.stack 2x RAM spike!)
+                mask_arr = np.empty((total_frames, h, w), dtype=np.float32) if need_mask else None
+                img_arr = np.empty((total_frames, h, w, 3), dtype=np.float32) if need_img_compute else None
+                prompt_arr = np.empty((total_frames, h, w, 3), dtype=np.float32) if need_prompt_img else None
+                idp_arr = np.empty((total_frames, h, w, 3), dtype=np.float32) if need_idp_compute else None
+                ov_arr = None  # allocated on t == 0 to match 3ch RGB or 4ch RGBA automatically
+
+                if need_fm or need_orig_f32:
+                    for t in range(total_frames):
+                        f_u8 = vid_u8[t]
+                        fm = None
+                        if need_fm:
+                            fm = _condition_mask_for_sec(
+                                raw_mask=tracked_pos[t],
+                                rgb_u8=f_u8,
+                                sec_binarize=bool(sec_binarize),
+                                threshold=float(threshold),
+                                min_island_area=int(min_island_area),
+                                fill_pinholes_px=int(fill_pinholes_px),
+                                edge_grow_px=int(edge_grow_px),
+                                edge_refine=str(edge_refine),
+                                feather_px=int(feather_px),
+                                invert_mask=bool(invert_mask),
+                                birefnet_model=str(birefnet_model),
+                            )
+                            if mask_arr is not None:
+                                mask_arr[t] = fm
+
+                        if not need_orig_f32:
+                            continue
+
+                        orig_f32 = f_u8.astype(np.float32) / 255.0
+                        if img_arr is not None:
+                            m3 = fm[:, :, None]
+                            img_arr[t] = orig_f32 * (1.0 - m3) + 0.5 * m3
+                        if prompt_arr is not None:
+                            if float(fm.max()) > 1e-4:
+                                m3 = fm[:, :, None]
+                                prompt_arr[t] = orig_f32 * m3 + 1.0 * (1.0 - m3)
+                            else:
+                                prompt_arr[t] = orig_f32
+                        if idp_arr is not None:
+                            exc_t = tracked_exc[t] if tracked_exc is not None else None
+                            frame_objs = [(oid, seq[t]) for (oid, seq) in selected_obj_seqs]
+                            idp_arr[t] = _render_id_preview_frame(
+                                orig_f32,
+                                frame_objs,
+                                exclude_mask=exc_t if (exc_t is not None and float(exc_t.max()) > 1e-4) else None,
+                            )
+                        if need_ov_compute:
+                            ov_f32 = _render_mask_overlay_frame(
+                                orig_f32, fm, str(overlay_style), decontaminate=decontam
+                            )
+                            if ov_arr is None:
+                                ov_arr = np.empty((total_frames, h, w, int(ov_f32.shape[-1])), dtype=np.float32)
+                            ov_arr[t] = ov_f32
+
+                del tracked_pos, selected_obj_seqs
+
+                stub_img = torch.zeros((1, 1, 1, 3), dtype=torch.float32)
+                stub_mask = torch.zeros((1, 1, 1), dtype=torch.float32)
+
+                # Zero-copy tensor reuse for untouched video streams (0 extra GB allocated!)
+                orig_t = vid_bhwc if need_orig else stub_img
+                if need_img:
+                    img_t = torch.from_numpy(img_arr) if img_arr is not None else vid_bhwc
+                else:
+                    img_t = stub_img
+                mask_t = torch.from_numpy(mask_arr) if mask_arr is not None else stub_mask
+                prompt_t = torch.from_numpy(prompt_arr) if prompt_arr is not None else stub_img
+                exc_mask_t = (
+                    torch.from_numpy(np.ascontiguousarray(tracked_exc, dtype=np.float32))
+                    if (need_exc_mask and tracked_exc is not None)
+                    else stub_mask
                 )
-                for t in range(total_frames):
-                    f_u8 = vid_u8[t]
-                    fm = _condition_mask_for_sec(
-                        raw_mask=tracked_pos[t],
-                        rgb_u8=f_u8,
-                        sec_binarize=bool(sec_binarize),
-                        threshold=float(threshold),
-                        min_island_area=int(min_island_area),
-                        fill_pinholes_px=int(fill_pinholes_px),
-                        edge_grow_px=int(edge_grow_px),
-                        edge_refine=str(edge_refine),
-                        feather_px=int(feather_px),
-                        invert_mask=bool(invert_mask),
-                        birefnet_model=str(birefnet_model),
-                    )
-                    orig_f32 = f_u8.astype(np.float32) / 255.0
-                    if str(painted_area) == "fill":
-                        m3 = fm[:, :, None]
-                        out_f32 = orig_f32 * (1.0 - m3) + 0.5 * m3
-                    else:
-                        out_f32 = orig_f32
-                    if float(fm.max()) > 1e-4:
-                        m3 = fm[:, :, None]
-                        pr_f32 = orig_f32 * m3 + 1.0 * (1.0 - m3)
-                    else:
-                        pr_f32 = orig_f32
+                del tracked_exc
 
-                    exc_t = tracked_exc[t]
-                    frame_objs = [(oid, seq[t]) for (oid, seq) in selected_obj_seqs]
-                    idp_f32 = _render_id_preview_frame(
-                        orig_f32,
-                        frame_objs,
-                        exclude_mask=exc_t if float(exc_t.max()) > 1e-4 else None,
-                    )
+                idp_t_full = torch.from_numpy(idp_arr) if idp_arr is not None else stub_img
+                id_preview_t = idp_t_full if need_id_preview else stub_img
+                if need_overlay:
                     if str(overlay_style) == "id_labels":
-                        ov_f32 = idp_f32
+                        overlay_t = idp_t_full
+                    elif ov_arr is not None:
+                        overlay_t = torch.from_numpy(ov_arr)
                     else:
-                        ov_f32 = _render_mask_overlay_frame(orig_f32, fm, str(overlay_style), decontaminate=decontam)
+                        overlay_t = stub_img
+                else:
+                    overlay_t = stub_img
 
-                    out_imgs.append(out_f32)
-                    out_origs.append(orig_f32)
-                    out_prompts.append(pr_f32)
-                    out_masks.append(fm)
-                    out_overlays.append(ov_f32)
-                    out_excs.append(exc_t)
-                    out_idps.append(idp_f32)
-
-                img_t = torch.from_numpy(np.stack(out_imgs, axis=0))
-                orig_t = torch.from_numpy(np.stack(out_origs, axis=0))
-                prompt_t = torch.from_numpy(np.stack(out_prompts, axis=0))
-                mask_t = torch.from_numpy(np.stack(out_masks, axis=0))
-                overlay_t = torch.from_numpy(np.stack(out_overlays, axis=0))
-                exc_mask_t = torch.from_numpy(np.stack(out_excs, axis=0))
-                id_preview_t = torch.from_numpy(np.stack(out_idps, axis=0))
+                skipped_heavy = [
+                    _FME_OUTPUT_SLOT_NAMES[s] for s in _FME_HEAVY_OUTPUT_SLOTS if s not in active_slots
+                ]
+                built_heavy = [
+                    _FME_OUTPUT_SLOT_NAMES[s] for s in _FME_HEAVY_OUTPUT_SLOTS if s in active_slots
+                ]
+                if skipped_heavy:
+                    print(
+                        f"[FrameMaskEditor] Low-RAM video outputs ({total_frames}f {w}x{h}): "
+                        f"built [{', '.join(built_heavy) or 'none'}], "
+                        f"skipped {len(skipped_heavy)} unwired [{', '.join(skipped_heavy)}]"
+                    )
             else:
                 active_mask_fn = kf_files.get(idx) or str(mask_file or "").strip()
                 painted_mask = _load_saved_mask(active_mask_fn, h, w) if active_mask_fn else None

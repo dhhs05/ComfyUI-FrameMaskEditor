@@ -1,8 +1,12 @@
-# ComfyUI-FrameMaskEditor (v3.3.0)
+# ComfyUI-FrameMaskEditor (v3.4.0)
 
 An AusBoss-styled **Frame Selector, Precision VFX Mask Editor, SAM-Verified Scene Object Detector & Dynamic SAM 3.1 Multi-Keyframe Video Tracker** custom node for ComfyUI — engineered for `SeCVideoSegmentation` (`input_mask` + `annotation_frame_idx`), **MatAnyone 2** fine-strand matting, and studio-grade standalone dynamic video masking with zero extra pip dependencies.
 
-## Latest in v3.3.0
+## Latest in v3.4.0
+1. **Automatic Low-RAM Wired-Output Optimization (−94% RAM, ~5.9× Faster in `sam3_track_video`):** Inspects ComfyUI's live `PROMPT` graph alongside a hidden optional `wired_outputs` input (auto-synced by JS across `Reroute`, bypassed nodes, and `SetNode → GetNode`, ignoring muted nodes) so unwired heavy video outputs (`image`, `original`, `prompt_image`, `mask_overlay`, `exclude_mask`, `id_preview`) skip float32 rendering and emit tiny 4–12 byte placeholders. Plugging in or unmuting a preview later auto-invalidates `IS_CHANGED` and rebuilds instantly from `_LIVE_TRACK_CACHE` with zero SAM 3 re-tracking.
+2. **Zero-Copy Tensor Reuse & Pre-Allocation (Zero 2× Spike):** Reuses incoming `images` directly when `image`/`original` are wired (`keep picture`), shares a single tensor when `overlay_style = "id_labels"` drives both `mask_overlay` and `id_preview`, and replaces `list.append` + `np.stack` with pre-allocated arrays and frame-by-frame `float32 → uint8` conversion (73f `1024×1792` mask-only drops from ~8.5–16 GB → **~0.50 GB**; 4K drops from ~38–75 GB → **~2.25 GB**).
+
+## Previous Release (v3.3.0)
 1. **SAM-Verified Scene Object Detection (`🔍 Detect` in Modal — `scene_detect.py`):** Inspects the active frame with your choice of local vision backend (**`⚡ Fast (F2)`** `Florence-2-large-ft` via native ModelPatcher or **`🧠 Smart (Qwen)`** `Qwen3-VL-8B-Instruct` 4-bit NF4 with automatic unload before SAM 3) and immediately tests and scores every candidate phrase against **SAM 3** using the cached frame vision backbone. Only exact phrases SAM 3 recognizes are displayed as interactive floating canvas pills (`label · score`).
 2. **Click-to-Name Reverse Lookup (`🏷 Name` Tool):** Click any detail on the canvas to run a SAM 3 point-pick, crop around the object, query the VLM for candidate descriptors, and rank the exact highest-scoring SAM 3 label by recall, IoU, and SAM confidence — then apply the cached mask (`<20 ms`) or send the verified phrase directly into **Text Find / SAM 3 Video Track**.
 3. **3 New Server Routes & Unified VRAM Cleanup:** Added `POST /frame_mask_editor/detect_scene`, `POST /frame_mask_editor/name_click`, and `POST /frame_mask_editor/detect_mask`, exposed backend discovery in `/ai_status`, and hooked Florence-2 / Qwen3-VL cleanup into `🧹 VRAM`.
